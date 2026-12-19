@@ -1,0 +1,84 @@
+name: 镜像验证与发布
+on:
+  pull_request:
+  push:
+    tags: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      checksum: ${{ steps.archive.outputs.checksum }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: 检查源码及部署配置
+        run: |
+          set -euo pipefail
+          for f in docker/*.sh scripts/*.sh scripts/openrc/* ci/*.sh tests/*.sh; do sh -n "$f"; done
+          python3 -m unittest discover -s tests
+          IMAGE_TAG=verify docker compose config -q
+          if env -u IMAGE_TAG docker compose config -q 2>/dev/null; then exit 1; fi
+      - name: 构建并验证候选镜像
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 -t py38deps:candidate .
+          candidate=$(docker image inspect py38deps:candidate --format '{{.Id}}')
+          sh ci/integration.sh "$candidate"
+          test "$(docker image inspect py38deps:candidate --format '{{.Id}}')" = "$candidate"
+      - name: 保存已验证的镜像
+        id: archive
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          docker save -o candidate.tar py38deps:candidate
+          echo "checksum=$(sha256sum candidate.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name != 'pull_request'
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate.tar
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    if: (github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: 校验并载入产物
+        env:
+          EXPECTED: ${{ needs.verify.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          echo "$EXPECTED  candidate.tar" | sha256sum -c -
+          docker load -i candidate.tar
+      - name: 发布至 GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag=${GITHUB_SHA:0:7}
+          else
+            tag=$GITHUB_REF_NAME
+            [[ "$tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]
+            [[ "${tag,,}" != latest && ! "$tag" =~ ^[a-fA-F0-9]{7}$ ]]
+          fi
+          target="ghcr.io/neanc/py38deps-mirror:$tag"
+          docker tag py38deps:candidate "$target"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$target"
