@@ -67,3 +67,13 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(Client(self.root, self.config).hosts, {"github.com": "1.1.1.1"})
         self.config["ENABLE_HOSTS_UPDATE"] = "no"
         self.assertEqual(Client(self.root, self.config).hosts, {})
+
+    def test_refresh_lock(self):
+        """刷新与同步可以并行，同卷的第二次刷新必须退出。"""
+        from scripts.lib.network import lock
+        client = Client(self.root, self.config)
+        with lock(self.root), lock(self.root, "hosts"):
+            with patch.object(client, "fetch") as fetch:
+                with self.assertRaises(BlockingIOError):
+                    client.refresh()
+                fetch.assert_not_called()

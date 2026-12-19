@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -22,6 +23,22 @@ PARENTS = {
     "objects.githubusercontent.com": "githubusercontent.com",
 }
 ALLOWED = set(PARENTS) | {"github.io", "githubusercontent.com"}
+
+
+@contextmanager
+def lock(root, name="sync"):
+    """持有进程级卷锁，程序终止时由系统释放。"""
+    with (root / f"{name}.lock").open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise BlockingIOError("同类任务正在运行") from exc
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 def settings(root, env=None):
@@ -94,6 +111,11 @@ class Client:
         """从主备数据源获取地址，完整解析后原子发布。"""
         if self.cfg["ENABLE_HOSTS_UPDATE"] == "no":
             return
+        with lock(self.snapshot.parent.parent, "hosts"):
+            self._refresh()
+
+    def _refresh(self):
+        """在独占刷新锁内完成下载和快照替换。"""
         self.snapshot.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.snapshot.parent) as folder:
             tmp = Path(folder) / "download"

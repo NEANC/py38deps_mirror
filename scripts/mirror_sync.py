@@ -7,7 +7,6 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
 from datetime import datetime
 from html import escape
 from html.parser import HTMLParser
@@ -15,7 +14,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 from uuid import uuid4
 
-from scripts.lib.network import Client, settings
+from scripts.lib.network import Client, lock, settings
 
 FLAT = "https://py38deps.github.io/py38deps/flat/"
 PREFIX = "https://github.com/py38deps/py38deps/releases/download/"
@@ -66,22 +65,6 @@ def parse(text, packages):
     if not projects or wanted - projects.keys():
         raise ValueError("上游索引为空或缺少项目 " + ", ".join(sorted(wanted - projects.keys())))
     return {k: projects[k] for k in sorted(wanted or projects.keys())}
-
-
-@contextmanager
-def lock(root):
-    """持有进程级卷锁，程序终止时由系统释放。"""
-    with (root / "sync.lock").open("a+b") as stream:
-        if os.name == "nt":
-            import msvcrt
-            try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise BlockingIOError("同步正在运行") from exc
-        else:
-            import fcntl
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
 
 
 def sha256(path):
@@ -204,6 +187,6 @@ if __name__ == "__main__":
     try:
         main()
     except BlockingIOError:
-        sys.exit("同卷已有同步进程")
+        sys.exit("同卷已有同类操作正在运行")
     except (ValueError, OSError) as error:
         sys.exit(str(error))
