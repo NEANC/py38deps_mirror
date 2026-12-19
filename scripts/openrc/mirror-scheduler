@@ -1,0 +1,7 @@
+#!/sbin/openrc-run
+name="mirror-scheduler"
+command="/app/scripts/mirror-scheduler.sh"
+command_background=true
+pidfile="$XDG_RUNTIME_DIR/mirror-scheduler.pid"
+output_log="/proc/1/fd/1"
+error_log="/proc/1/fd/2"

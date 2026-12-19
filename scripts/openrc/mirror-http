@@ -1,0 +1,8 @@
+#!/sbin/openrc-run
+name="mirror-http"
+command="/usr/sbin/lighttpd"
+command_args="-D -f /app/docker/lighttpd.conf"
+command_background=true
+pidfile="$XDG_RUNTIME_DIR/mirror-http.pid"
+output_log="/proc/1/fd/1"
+error_log="/proc/1/fd/2"
