@@ -14,9 +14,13 @@ if not file then
 end
 local id = file:read("*l")
 file:close()
-if not id or not id:match("^%x+$") then return 503 end
+if not id or #id ~= 32 or not id:match("^%x+$") then return 503 end
+local index = io.open("/var/lib/py38deps-mirror/public/snapshots/" .. id .. "/index.html", "r")
+if not index then return 503 end
+index:close()
 if path == "/readyz" then return 0 end
-if path:match("^/packages/%x+/[%w_.!+%-]+%.whl$") then
+local digest = path:match("^/packages/(%x+)/[%w_.!+%-]+%.whl$")
+if digest and #digest == 64 then
     request.resp_header["Cache-Control"] = "public, max-age=31536000, immutable"
     return 0
 end

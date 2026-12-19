@@ -4,7 +4,6 @@ import os
 import re
 import shutil
 import sys
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -76,8 +75,11 @@ def sha256(path):
 def download(root, name, url, digest, fetch):
     """按内容摘要隔离版本，单个文件首次失败后最多重试三次。"""
     dest = root / "public/packages" / digest / name
-    if dest.is_file() and sha256(dest) == digest:
-        return False
+    if dest.is_file():
+        if sha256(dest) == digest:
+            return False
+        # 先撤下已确认损坏的副本，修复失败时避免继续提供错误字节。
+        dest.unlink()
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = root / "tmp" / (name + ".part")
     for attempt in range(4):
@@ -121,10 +123,8 @@ def wheel_links(files, prefix):
         yield f"{prefix}packages/{digest}/{quote(name)}#sha256={digest}", name
 
 
-def publish(root, projects, total):
-    """写完所有页面后切换单个指针，保留上一代页面及所有历史 wheel。"""
-    old = current(root)
-    snapshot = root / "public/snapshots" / uuid4().hex
+def build_pages(snapshot, projects, total):
+    """在非公开暂存区生成整套页面。"""
     write_page(snapshot / "simple", "Simple index", ((p + "/", p) for p in projects))
     for project, files in projects.items():
         write_page(snapshot / "simple" / project, project, wheel_links(files, "../../"))
@@ -134,9 +134,28 @@ def publish(root, projects, total):
     intro = (f"<p>上次成功同步 {stamp} · {len(projects)} 个项目 · {total} 个 wheel</p>"
              "<p>安装时将本页的 simple/ 地址作为 pip 的额外索引，保留 PyPI 获取其他依赖。</p>")
     write_page(snapshot, "py38deps 镜像", [("simple/", "项目索引"), ("flat/", "所有 wheel")], intro)
+
+
+def publish(root, projects, total):
+    """先准备完整页面，再切换指针，异常时回收未发布文件。"""
+    old = current(root)
+    snapshot = root / "public/snapshots" / uuid4().hex
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    stage = root / "tmp/next-index"
     pointer = root / "current.new"
-    pointer.write_text(snapshot.name, encoding="ascii")
-    pointer.replace(root / "current")
+    if stage.exists():
+        shutil.rmtree(stage)
+    try:
+        build_pages(stage, projects, total)
+        pointer.write_text(snapshot.name, encoding="ascii")
+        stage.replace(snapshot)
+        pointer.replace(root / "current")
+    finally:
+        pointer.unlink(missing_ok=True)
+        if stage.exists():
+            shutil.rmtree(stage)
+        if snapshot.exists() and current(root) != snapshot:
+            shutil.rmtree(snapshot)
     for folder in snapshot.parent.iterdir():
         if folder not in (old, snapshot) and re.fullmatch("[a-f0-9]{32}", folder.name):
             shutil.rmtree(folder)

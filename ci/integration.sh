@@ -64,12 +64,29 @@ start_mirror
 await_http readyz 200
 docker exec "$id" rc-service --user mirror-http status
 docker exec "$id" rc-service --user mirror-scheduler status
-docker exec "$id" python3 -m scripts.mirror_sync sync
+# 在独立测试卷中破坏一个文件，校验增量修复和对外路径约束。
+docker exec "$id" sh -ec '
+    file=$(find "$HOME/public/packages" -name "hpack*.whl" | head -n 1)
+    test -n "$file"
+    printf corrupted > "$file"
+    mkdir -p "$HOME/public/packages/abcd"
+    printf invalid > "$HOME/public/packages/abcd/test.whl"
+    test "$(curl -s -o /dev/null -w "%{response_code}" http://127.0.0.1:8080/packages/abcd/test.whl)" = 404
+    python3 -m scripts.mirror_sync sync
+    test "$(sha256sum "$file" | cut -d" " -f1)" = "$(basename "$(dirname "$file")")"
+'
 docker exec "$id" sh -ec 'test -s "$HOME/current"; test -s "$HOME/runtime/crontab"'
 docker restart -t 20 "$id" >/dev/null
 await_http simple/hpack/ 200
 stop_mirror
 start_mirror --network none -e ENABLE_HOSTS_UPDATE=no -e ENABLE_CRON=no
+await_http readyz 200
+docker exec "$id" sh -ec '
+    index="$HOME/public/snapshots/$(cat "$HOME/current")/index.html"
+    mv "$index" "$HOME/tmp/hidden"
+    test "$(curl -s -o /dev/null -w "%{response_code}" http://127.0.0.1:8080/readyz)" = 503
+    mv "$HOME/tmp/hidden" "$index"
+'
 await_http readyz 200
 docker build -q -f tests/client.Dockerfile -t "$client" tests
 docker run --rm --network container:"$id" --cap-drop ALL --security-opt no-new-privileges:true "$client"

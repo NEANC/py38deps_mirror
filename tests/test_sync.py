@@ -94,3 +94,30 @@ class SyncTests(unittest.TestCase):
                     self.fail()
         with lock(self.root):
             self.assertIsNone(current(self.root))
+
+    def test_interrupted_index(self):
+        """写入失败不残留半成品，进程中断留下的暂存目录可恢复。"""
+        sync(self.root, self.cfg, self.fetch)
+        old = current(self.root)
+        stale = self.root / "tmp/next-index"
+        stale.mkdir()
+        (stale / "unpublished").touch()
+        with patch("scripts.mirror_sync.write_page", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                sync(self.root, self.cfg, self.fetch)
+        self.assertFalse(stale.exists())
+        self.assertEqual(list(old.parent.iterdir()), [old])
+        self.assertEqual(current(self.root), old)
+
+    @patch("scripts.mirror_sync.time.sleep")
+    def test_bad_local_file_with_failed_repair(self, sleep):
+        """离线时已确定损坏的副本不能继续对外提供。"""
+        sync(self.root, self.cfg, self.fetch)
+        wheel = next((self.root / "public/packages").rglob("other*.whl"))
+        wheel.write_bytes(b"bad")
+        from scripts.mirror_sync import download
+        with self.assertRaises(OSError):
+            download(self.root, wheel.name, "unused", wheel.parent.name, self.offline)
+        self.assertFalse(wheel.exists())
+        sync(self.root, self.cfg, self.fetch)
+        self.assertEqual(wheel.read_bytes(), b"other")
