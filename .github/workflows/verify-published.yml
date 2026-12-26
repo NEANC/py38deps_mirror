@@ -1,0 +1,138 @@
+name: 已发布镜像验收
+on:
+  push:
+    branches: [ci/verify-ea5cf24]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [full, offline, schedule]
+    env:
+      IMAGE_TAG: ea5cf24
+      IMAGE: ghcr.io/neanc/py38deps-mirror:ea5cf24
+      EXPECTED: sha256:51e270e478106fa0d72754f553975213042b9e840d2b6ce54eb95586ac271b32
+      SERVICE: py38deps-mirror
+      BASE: http://127.0.0.1:8080
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 匿名拉取并核对发布摘要
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG=$(mktemp -d)
+          docker compose config -q
+          if env -u IMAGE_TAG docker compose config -q 2>/dev/null; then exit 1; fi
+          docker compose pull --quiet
+          docker image inspect "$IMAGE" --format '{{json .RepoDigests}} {{.Os}}/{{.Architecture}} {{.Config.User}}'
+          docker image inspect "$IMAGE" --format '{{json .RepoDigests}}' | grep -F "ghcr.io/neanc/py38deps-mirror@$EXPECTED"
+          test "$(docker image inspect "$IMAGE" --format '{{.Os}}/{{.Architecture}} {{.Config.User}}')" = 'linux/amd64 10001:10001'
+      - name: 默认空卷启动
+        if: matrix.check == 'full'
+        run: |
+          set -euo pipefail
+          docker compose up -d --pull never --no-build
+          id=$(docker compose ps -q "$SERVICE")
+          docker inspect "$id" | python3 -c '
+          import json,sys
+          c=json.load(sys.stdin)[0]
+          h=c["HostConfig"]
+          assert h["ReadonlyRootfs"] and "ALL" in h["CapDrop"] and "no-new-privileges:true" in h["SecurityOpt"]
+          assert h["PortBindings"]["8080/tcp"] == [{"HostIp":"127.0.0.1","HostPort":"8080"}]
+          assert [(m["Type"],m["Name"],m["Destination"]) for m in c["Mounts"]] == [("volume","py38deps-mirror-data","/var/lib/py38deps-mirror")]
+          print("通过：只读根、权限、回环端口和唯一命名卷")'
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 1 "$BASE/healthz"
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/readyz")" = 503
+          docker exec "$id" sh -ec 'cat "$HOME/runtime/crontab"; cat "$HOME/runtime/timezone"; id'
+      - name: 等待全量发布并复核每个文件
+        if: matrix.check == 'full'
+        run: |
+          set -euo pipefail
+          until curl -fs "$BASE/readyz"; do
+            docker compose logs --tail 2 "$SERVICE"
+            sleep 20
+          done
+          docker compose cp "$SERVICE:/var/lib/py38deps-mirror/tmp/flat.html" /tmp/upstream.html
+          python3 ci/check_published.py
+          docker compose exec -T "$SERVICE" python3 -m scripts.mirror_sync sync | tee /tmp/incremental
+          grep '本次下载 0$' /tmp/incremental
+          for platform in win_amd64 manylinux2014_x86_64; do
+            python3 -m pip --isolated --disable-pip-version-check download --no-cache-dir --no-deps --only-binary=:all: --platform "$platform" --python-version 3.8 --abi cp38 --implementation cp --index-url "$BASE/simple/" -d /tmp/wheels msgspec
+          done
+      - name: 源码一致性、故障用例、断网和反代
+        if: matrix.check == 'offline'
+        run: |
+          set -euo pipefail
+          id=$(docker create "$IMAGE")
+          docker cp "$id:/app/scripts" /tmp/shipped
+          docker rm "$id"
+          diff -r scripts /tmp/shipped
+          python3 -m unittest discover -v -s tests
+          sh ci/integration.sh "$IMAGE"
+      - name: 首次失败重试、配置优先级、定时同步和地址刷新
+        if: matrix.check == 'schedule'
+        run: |
+          set -euo pipefail
+          docker compose run --rm -T --no-deps --pull never --entrypoint sh "$SERVICE" -ec 'mkdir -p "$HOME/config"; echo PACKAGES=not-an-upstream-package > "$HOME/config/mirror.env"'
+          export ENABLE_CRON=no
+          docker compose up -d --pull never
+          id=$(docker compose ps -q "$SERVICE")
+          timeout 120 bash -c 'until docker compose logs | grep -q "首次同步失败"; do sleep 2; done'
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/readyz")" = 503
+          docker exec "$id" sh -ec 'echo PACKAGES=hpack > "$HOME/config/mirror.env"'
+          timeout 150 bash -c 'until curl -fs "$BASE/readyz"; do sleep 3; done'
+          test "$(docker compose ps -q "$SERVICE")" = "$id"
+          test "$(curl -fsS "$BASE/simple/" | grep -c "<a href=")" = 1
+          docker compose logs --tail 12
+          export PACKAGES='hpack;h2;hyperframe' ENABLE_CRON=yes CRON_SCHEDULE='* * * * *' HOSTS_CRON='* * * * *'
+          docker compose up -d --force-recreate --pull never
+          id=$(docker compose ps -q "$SERVICE")
+          timeout 120 bash -c 'until curl -fs "$BASE/simple/h2/"; do sleep 2; done'
+          test "$(curl -fsS "$BASE/simple/" | grep -c "<a href=")" = 3
+          docker exec "$id" sh -ec 'cat "$HOME/runtime/crontab"; grep -x PACKAGES=hpack "$HOME/config/mirror.env"; cat "$HOME/hosts/snapshot.json"'
+          before=$(docker exec "$id" sh -c 'cat "$HOME/current"')
+          hosts=$(docker exec "$id" sh -c 'stat -c %Y "$HOME/hosts/snapshot.json"')
+          for n in {1..45}; do
+            sleep 2
+            after=$(docker exec "$id" sh -c 'cat "$HOME/current"')
+            updated=$(docker exec "$id" sh -c 'stat -c %Y "$HOME/hosts/snapshot.json"')
+            if [[ "$after" != "$before" && "$updated" -gt "$hosts" ]]; then break; fi
+          done
+          test "$after" != "$before"
+          test "$updated" -gt "$hosts"
+          echo "自动发布 $before -> $after，地址快照 $hosts -> $updated"
+          if docker exec -e PACKAGES=missing-project "$id" python3 -m scripts.mirror_sync sync; then exit 1; fi
+          test "$after" = "$(docker exec "$id" sh -c 'cat "$HOME/current"')"
+          curl -fsS "$BASE/readyz"
+          curl -fsS "$BASE/simple/hpack/"
+          docker exec -i "$id" python3 - <<'PY'
+          from scripts.mirror_sync import ROOT, FLAT, settings, Client, parse, sha256
+          from unittest.mock import patch
+          from urllib.parse import urlsplit
+          cfg = settings(ROOT, {"PROXY_URL":"http://127.0.0.1:1"})
+          c = Client(ROOT, cfg)
+          c.hosts = dict.fromkeys(("github.io", "github.com", "githubusercontent.com"), "127.0.0.1")
+          tmp = ROOT / "tmp/route-test"
+          with patch.object(c, "request", wraps=c.request) as calls:
+              c.fetch(FLAT, tmp)
+              url, digest = next(iter(parse(tmp.read_text(), "hpack")["hpack"].values()))
+              c.fetch(url, tmp)
+              assert sha256(tmp) == digest
+              routes = [(urlsplit(call.args[0]).hostname, *call.args[2:]) for call in calls.call_args_list]
+              print(routes)
+              assert len(routes) >= 9
+              for host in ("py38deps.github.io", "github.com", "release-assets.githubusercontent.com"):
+                  assert [(p,ip) for h,p,ip in routes if h == host][:3] == [(cfg["PROXY_URL"],None),(None,"127.0.0.1"),(None,None)]
+          PY
+      - name: 打印服务状态并回收测试卷
+        if: always() && matrix.check != 'offline'
+        run: |
+          docker compose ps
+          docker compose logs --tail 20
+          docker compose down -v
