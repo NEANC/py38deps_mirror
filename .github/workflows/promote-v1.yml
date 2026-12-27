@@ -1,0 +1,56 @@
+name: 发布已验收的 py38deps_mirror v1.0.0
+on:
+  push:
+    branches: [ci/promote-v1.0.0]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE: ea5cf242643208064933a4affc2d05faa9052caa
+  IMAGE: ghcr.io/neanc/py38deps-mirror
+  DIGEST: sha256:51e270e478106fa0d72754f553975213042b9e840d2b6ce54eb95586ac271b32
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          persist-credentials: false
+      - name: 核对主分支并验证原始镜像
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          python3 -m unittest discover -s tests
+          IMAGE_TAG=v1.0.0 docker compose config -q
+          docker pull "$IMAGE:ea5cf24"
+          docker image inspect "$IMAGE:ea5cf24" --format '{{json .RepoDigests}}' | grep -F "$IMAGE@$DIGEST"
+          sh ci/integration.sh "$IMAGE@$DIGEST"
+
+  promote:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: 为同一份已验证清单设置版本和最新标签
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)" = "$SOURCE"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v1.0.0" --jq length)" = 0
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:v1.0.0" -t "$IMAGE:latest" "$IMAGE@$DIGEST"
+          docker logout ghcr.io
+          for tag in v1.0.0 latest; do
+            docker pull "$IMAGE:$tag"
+            docker image inspect "$IMAGE:$tag" --format '{{json .RepoDigests}}' | grep -F "$IMAGE@$DIGEST"
+          done
+          # 由同一工作流创建版本引用，避免再次从浮动基础镜像构建。
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/v1.0.0 -f sha="$SOURCE"
